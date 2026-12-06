@@ -7,7 +7,7 @@
 //! a clean early EOF and cache a truncated track.
 
 use super::{
-    YouTubeDlMetadata,
+    YouTubeDlMetadata, available,
     cancel::Cancel,
     chunked::{self, ByteStream, ChunkRequest, FetchError, PaceReporter},
     sidecar, source,
@@ -103,6 +103,9 @@ pub(super) struct DirectFetch {
     webpage_url: String,
     req: ChunkRequest,
     attempts: Attempts,
+    /// The track's stop signal, so a post-refresh wait (see [`available`]) can be cut
+    /// short when the track goes away.
+    cancel: Arc<Cancel>,
     /// The stream [`Self::open`] already opened. [`Self::run`] drains this first and
     /// opens its own after each recovery.
     opened: Option<ByteStream>,
@@ -127,7 +130,7 @@ impl DirectFetch {
         cancel: Arc<Cancel>,
         window: u64,
     ) -> Result<(Self, PaceReporter), FetchError> {
-        let (gate, reporter) = chunked::pace_channel(window, cancel);
+        let (gate, reporter) = chunked::pace_channel(window, cancel.clone());
         req.set_pace(gate);
         let opened = req.open(0).await?;
         Ok((
@@ -135,6 +138,7 @@ impl DirectFetch {
                 webpage_url,
                 req,
                 attempts: Attempts::new(0),
+                cancel,
                 opened: Some(opened),
             },
             reporter,
@@ -168,6 +172,11 @@ impl DirectFetch {
                 Recovery::Refresh => {
                     tracing::info!(offset, error = %err, "signed url is dead; re-extracting");
                     self.refresh().await?;
+                    // The refresh may have waited out a pre-roll ad, long enough for
+                    // the track to be dropped.
+                    if tail.is_cancelled() {
+                        return Ok(());
+                    }
                 }
                 Recovery::Fail => {
                     tracing::warn!(offset, error = %err, "fetch unrecoverable; track will end early");
@@ -206,6 +215,9 @@ impl DirectFetch {
     /// already in the tail file -- resuming at the current offset means nothing
     /// otherwise. Either failure ends the track, which is recoverable: a failed tail is
     /// discarded, so the next play starts clean.
+    ///
+    /// A fresh extract is a fresh player response, which may carry its own pre-roll ad:
+    /// its `available_at` is waited out here, or the reopen would be refused again.
     async fn refresh(&mut self) -> io::Result<()> {
         let info = sidecar::extract(&self.webpage_url, false)
             .await
@@ -221,6 +233,8 @@ impl DirectFetch {
             )));
         }
         self.req.rebind(url, headers);
+        // A cancel ends the wait early; the caller notices it and stops.
+        available::wait(meta.available_at, &self.cancel).await;
         Ok(())
     }
 }

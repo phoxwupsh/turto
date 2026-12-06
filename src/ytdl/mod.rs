@@ -4,6 +4,7 @@ use songbird::input::Input;
 use std::{collections::HashMap, sync::Arc};
 use url::Url;
 
+mod available;
 mod cancel;
 mod chunked;
 mod cookies;
@@ -43,6 +44,11 @@ pub struct YouTubeDlMetadata {
     pub timestamp: Option<i64>,
     pub uploader_url: Option<String>,
     pub channel_url: Option<String>,
+    /// Unix time before which googlevideo refuses the media -- the pre-roll ad wait
+    /// (see [`available`]). Fractional when the ad's skip offset is. A deadline for
+    /// *this* extract only, so it is never persisted with a queued track.
+    #[serde(default, skip_serializing)]
+    pub available_at: Option<f64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -260,7 +266,10 @@ impl YouTubeDl {
     /// which is [`direct`]'s job.
     async fn start_tail(&self) -> Result<tail::TailHandle, YouTubeDlError> {
         let meta = self.fetch_metadata().await?;
-        match self.open_tail(source::classify_source(&meta), None).await {
+        match self
+            .open_tail(source::classify_source(&meta), meta.available_at, None)
+            .await
+        {
             Ok(handle) => Ok(handle),
             Err(err @ YouTubeDlError::UnsupportedStream(_)) => Err(err),
             Err(err) => {
@@ -274,19 +283,36 @@ impl YouTubeDl {
     /// whatever the fresh metadata names -- possibly a different byte path entirely.
     async fn start_tail_fresh(&self) -> Result<tail::TailHandle, YouTubeDlError> {
         let (meta, info) = self.re_extract().await?;
-        self.open_tail(source::classify_source(&meta), Some(info))
-            .await
+        self.open_tail(
+            source::classify_source(&meta),
+            meta.available_at,
+            Some(info),
+        )
+        .await
     }
 
     /// Spawn the producer for one classified byte source. `info` is the dict the sidecar
     /// path downloads from; [`None`] takes the session cache. Only the direct-HTTP source
     /// has a recovery loop: it alone holds a URL that expires *and* knows where to resume.
+    ///
+    /// The Rust-fetched paths first wait out `available_at` (see [`available`]): the
+    /// eager open below would otherwise be refused, and the re-extract that answers a
+    /// refusal only starts a fresh wait. The sidecar path needs no wait here -- yt-dlp's
+    /// own downloader honours the deadline.
     async fn open_tail(
         &self,
         source: source::ByteSource,
+        available_at: Option<f64>,
         info: Option<Arc<serde_json::Value>>,
     ) -> Result<tail::TailHandle, YouTubeDlError> {
         let cancel = self.inner.cancel.clone();
+        if !matches!(source, source::ByteSource::Sidecar)
+            && !available::wait(available_at, &cancel).await
+        {
+            return Err(YouTubeDlError::Stream(
+                "track cancelled while waiting for its media to become available".into(),
+            ));
+        }
         match source {
             source::ByteSource::Http(req) => {
                 let (fetch, reporter) =
